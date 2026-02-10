@@ -1,0 +1,112 @@
+#!/bin/bash
+#
+# knoll - End-of-session cleanup and tracking
+#
+# Usage:
+#   knoll <project> --area <area1> [--area <area2>] [--summary "text"]
+#
+# Example:
+#   knoll claude-code-setup --area tools-and-systems --summary "Added project mgmt"
+#
+# This script performs mechanical tracking tasks:
+#   1. Calculate and log session hours
+#   2. Update token usage
+#   3. Log session to project's .sessions.tsv
+#   4. Sync to area(s) .sessions.tsv and ensure symlinks
+#
+# For AI-powered session summarization, use: /knoll (skill)
+
+set -e
+
+# Parse arguments
+PROJECT=""
+AREAS=()
+SUMMARY=""
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --area)
+      AREAS+=("$2")
+      shift 2
+      ;;
+    --summary)
+      SUMMARY="$2"
+      shift 2
+      ;;
+    *)
+      if [ -z "$PROJECT" ]; then
+        PROJECT="$1"
+      else
+        echo "Error: Unknown argument: $1" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+# Validate arguments
+if [ -z "$PROJECT" ]; then
+  echo "Usage: knoll <project> --area <area> [--summary \"text\"]" >&2
+  exit 1
+fi
+
+if [ ${#AREAS[@]} -eq 0 ]; then
+  echo "Error: At least one --area is required" >&2
+  exit 1
+fi
+
+if [ -z "$SUMMARY" ]; then
+  echo "Error: --summary is required" >&2
+  echo "Tip: Use /knoll (skill) for AI-generated summaries" >&2
+  exit 1
+fi
+
+echo "═══════════════════════════════════════════════"
+echo "  Knolling: $PROJECT"
+echo "═══════════════════════════════════════════════"
+echo
+
+# Step 1: Extract complete session data
+echo "📊 Extracting session data..."
+SESSION_JSON=$(session-data --json)
+
+# Parse JSON data
+BILLABLE_HOURS=$(echo "$SESSION_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin)['billable_hours'])")
+INPUT_TOKENS=$(echo "$SESSION_JSON" | python3 -c "import sys, json; print(int(json.load(sys.stdin)['input_tokens']))")
+OUTPUT_TOKENS=$(echo "$SESSION_JSON" | python3 -c "import sys, json; print(int(json.load(sys.stdin)['output_tokens']))")
+CACHE_TOKENS=$(echo "$SESSION_JSON" | python3 -c "import sys, json; print(int(json.load(sys.stdin)['cache_tokens']))")
+COST=$(echo "$SESSION_JSON" | python3 -c "import sys, json; print(f\"{json.load(sys.stdin)['cost']:.2f}\")")
+
+echo "  Duration: ${BILLABLE_HOURS}h | Tokens: ${INPUT_TOKENS}+${OUTPUT_TOKENS}+${CACHE_TOKENS} | Cost: \$$COST"
+echo
+
+# Step 2: Update project hours
+echo "⏱️  Updating project tracker..."
+cd "$PROJECTS_DIR" && project-update "$PROJECT" add-hours "$BILLABLE_HOURS"
+cd "$PROJECTS_DIR" && project-update "$PROJECT" touch
+echo
+
+# Step 3: Update token usage
+echo "🪙  Updating token usage..."
+cd "$PROJECTS_DIR" && project-tokens --update
+echo
+
+# Step 4: Log session to project's .sessions.tsv
+echo "📝 Logging session..."
+session-log "$PROJECT" "$BILLABLE_HOURS" "$INPUT_TOKENS" "$OUTPUT_TOKENS" "$CACHE_TOKENS" "$COST" "$SUMMARY"
+echo
+
+# Step 5: Sync to areas
+echo "🔗 Syncing to areas..."
+area-sync "$PROJECT" "${AREAS[@]}"
+echo
+
+echo "═══════════════════════════════════════════════"
+echo "✅ Knolling complete!"
+echo "═══════════════════════════════════════════════"
+echo
+echo "Project: $PROJECT"
+echo "Session: $BILLABLE_HOURS hours"
+echo "Areas: ${AREAS[*]}"
+echo "Summary: $SUMMARY"

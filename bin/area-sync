@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""
+Sync project to area(s): ensure symlinks exist and update area .sessions.tsv
+
+Usage:
+  area-sync <project> <area1> [area2] [area3]...
+
+Example:
+  area-sync claude-code-setup tools-and-systems
+  area-sync cover-letter-agent tools-and-systems job-search
+
+This script:
+1. Creates/updates symlinks in area folders (2-areas/<area>/<project>)
+2. Copies project's latest session to area's .sessions.tsv
+"""
+
+import sys
+import os
+from pathlib import Path
+from datetime import datetime
+
+def ensure_symlink(project, area, projects_dir, areas_dir):
+    """Ensure symlink exists in area folder pointing to project."""
+
+    project_path = projects_dir / project
+    area_path = areas_dir / area
+    symlink_path = area_path / project
+
+    # Create area directory if it doesn't exist
+    area_path.mkdir(parents=True, exist_ok=True)
+
+    # Determine relative path from area to project
+    # From: ~/Documents/2-areas/tools-and-systems/
+    # To:   ~/Documents/1-projects/claude-code-setup/
+    # Relative: ../../1-projects/claude-code-setup
+
+    try:
+        relative_path = os.path.relpath(project_path, area_path)
+    except ValueError:
+        # Paths on different drives (shouldn't happen on macOS)
+        print(f"Warning: Can't create relative path from {area_path} to {project_path}", file=sys.stderr)
+        return
+
+    # Create or update symlink
+    if symlink_path.exists() or symlink_path.is_symlink():
+        # Check if it points to the right place
+        if symlink_path.is_symlink():
+            current_target = os.readlink(symlink_path)
+            if current_target == relative_path:
+                # Already correct
+                return
+            else:
+                # Update symlink
+                symlink_path.unlink()
+
+    # Create new symlink
+    os.symlink(relative_path, symlink_path)
+    print(f"✓ Created symlink: 2-areas/{area}/{project}@ -> {relative_path}")
+
+def sync_area_sessions(project, area, projects_dir, areas_dir):
+    """Copy project's latest session to area's .sessions.tsv"""
+
+    project_sessions = projects_dir / project / '.sessions.tsv'
+    area_sessions = areas_dir / area / '.sessions.tsv'
+
+    if not project_sessions.exists():
+        # No sessions to sync
+        return
+
+    # Read project's latest session (last line)
+    with open(project_sessions, 'r') as f:
+        lines = f.readlines()
+
+    if len(lines) < 2:
+        # Only header, no data
+        return
+
+    header = lines[0].strip().split('\t')
+    latest_session = lines[-1].strip().split('\t')
+
+    # Parse session data
+    session_data = dict(zip(header, latest_session))
+
+    # Create area sessions file if it doesn't exist
+    if not area_sessions.exists():
+        area_header = "Date\tProject\tStart\tDuration\tInput\tOutput\tCache\tCost\tSummary\n"
+        area_sessions.write_text(area_header)
+
+    # Check if this session is already logged in area file
+    with open(area_sessions, 'r') as f:
+        area_lines = f.readlines()
+
+    # Look for duplicate: same date, same project
+    session_key = f"{session_data.get('Date', '')}\t{project}"
+    for line in area_lines[1:]:  # Skip header
+        if line.startswith(session_key):
+            # Already logged
+            return
+
+    # Append to area sessions
+    area_entry = (
+        f"{session_data.get('Date', '')}\t"
+        f"{project}\t"
+        f"{session_data.get('Start', '')}\t"
+        f"{session_data.get('Duration', '')}\t"
+        f"{session_data.get('Input', '')}\t"
+        f"{session_data.get('Output', '')}\t"
+        f"{session_data.get('Cache', '')}\t"
+        f"{session_data.get('Cost', '')}\t"
+        f"{session_data.get('Summary', '')}\n"
+    )
+
+    with open(area_sessions, 'a') as f:
+        f.write(area_entry)
+
+    print(f"✓ Synced session to 2-areas/{area}/.sessions.tsv")
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__)
+        sys.exit(1)
+
+    project = sys.argv[1]
+    areas = sys.argv[2:]
+
+    # Get directory paths
+    docs_dir = Path.home() / 'Library' / 'Mobile Documents' / 'com~apple~CloudDocs' / 'Documents'
+    projects_dir = docs_dir / '1-projects'
+    areas_dir = docs_dir / '2-areas'
+
+    # Verify project exists
+    project_path = projects_dir / project
+    if not project_path.exists():
+        print(f"Error: Project not found: {project_path}", file=sys.stderr)
+        sys.exit(1)
+
+    # Sync each area
+    for area in areas:
+        ensure_symlink(project, area, projects_dir, areas_dir)
+        sync_area_sessions(project, area, projects_dir, areas_dir)
+
+if __name__ == '__main__':
+    main()

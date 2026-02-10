@@ -1,0 +1,3 @@
+Project	Status	Priority	Started	Deadline	Tags	Input_Tokens	Output_Tokens	Hours	Last_Active	Notes
+my-project	Active	High	2026-01-01	2026-03-01	backend,api	0	0	0.0	-	Example project
+another-project	Paused	Medium	2026-01-15	-	frontend,react	0	0	2.5	2026-01-20	Waiting on design

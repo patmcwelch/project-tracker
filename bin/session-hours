@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""
+Calculate billable hours for current Claude Code session.
+Uses activity-based tracking by default (pauses clock during idle periods).
+
+Usage:
+  session-hours                          # Show billable hours (activity-based)
+  session-hours <project>                # Preview billing to project
+  session-hours <project> --update       # Bill hours and update tracker
+  session-hours --elapsed                # Use old elapsed-time method
+  session-hours --gap-threshold 30       # Customize idle gap (default: 15 min)
+"""
+
+import sys
+import os
+import json
+import math
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from subprocess import run, PIPE
+
+def find_current_session():
+    """Find the most recent Claude Code session log file across all sessions."""
+    projects_root = Path.home() / '.claude' / 'projects'
+
+    if not projects_root.exists():
+        print(f"❌ No Claude Code session logs found at {projects_root}", file=sys.stderr)
+        sys.exit(1)
+
+    # Find all .jsonl files across all session directories
+    session_files = list(projects_root.glob('**/*.jsonl'))
+
+    if not session_files:
+        print(f"❌ No session files found in {projects_root}", file=sys.stderr)
+        sys.exit(1)
+
+    # Get most recently modified file (this is the current session)
+    latest_session = max(session_files, key=lambda p: p.stat().st_mtime)
+    return latest_session
+
+def get_session_timestamps(session_file):
+    """Extract all message timestamps from session log."""
+    timestamps = []
+
+    with open(session_file, 'r') as f:
+        for line in f:
+            try:
+                data = json.loads(line)
+
+                # Get timestamps from actual user/assistant interactions
+                if data.get('type') in ['user', 'assistant'] and 'timestamp' in data:
+                    ts_str = data['timestamp']
+                    ts = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
+                    timestamps.append(ts)
+
+            except (json.JSONDecodeError, ValueError, KeyError):
+                continue
+
+    return sorted(timestamps) if timestamps else []
+
+def calculate_activity_based_hours(timestamps, gap_threshold_minutes=15):
+    """
+    Calculate billable hours based on activity, pausing clock during idle periods.
+
+    Args:
+        timestamps: List of datetime objects for messages
+        gap_threshold_minutes: Max minutes between messages to count as active work
+
+    Returns:
+        Dict with start, end, active time, work blocks, etc.
+    """
+    if not timestamps:
+        return None
+
+    max_gap = timedelta(minutes=gap_threshold_minutes)
+
+    # Group into work blocks
+    work_blocks = []
+    current_start = timestamps[0]
+    current_end = timestamps[0]
+
+    for i in range(len(timestamps) - 1):
+        gap = timestamps[i + 1] - timestamps[i]
+
+        if gap <= max_gap:
+            # Continue current block
+            current_end = timestamps[i + 1]
+        else:
+            # Save current block, start new one
+            work_blocks.append((current_start, current_end))
+            current_start = timestamps[i + 1]
+            current_end = timestamps[i + 1]
+
+    # Add final block
+    work_blocks.append((current_start, current_end))
+
+    # Calculate total active time
+    active_time = timedelta(0)
+    for start, end in work_blocks:
+        block_duration = end - start
+        active_time += block_duration
+        # Add small buffer for each work block (assume 5 min of work after last message)
+        active_time += timedelta(minutes=5)
+
+    active_hours = active_time.total_seconds() / 3600
+
+    # Round up to nearest 0.25 hour
+    billable_hours = math.ceil(active_hours / 0.25) * 0.25
+
+    # Ensure minimum 0.25 hours
+    if billable_hours < 0.25:
+        billable_hours = 0.25
+
+    start_time = timestamps[0]
+    end_time = timestamps[-1]
+    elapsed_hours = (end_time - start_time).total_seconds() / 3600
+    idle_hours = elapsed_hours - active_hours
+
+    return {
+        'start': start_time,
+        'end': end_time,
+        'elapsed_hours': elapsed_hours,
+        'active_hours': active_hours,
+        'idle_hours': idle_hours,
+        'billable_hours': billable_hours,
+        'work_blocks': work_blocks,
+        'gap_threshold_minutes': gap_threshold_minutes,
+        'message_count': len(timestamps)
+    }
+
+def calculate_elapsed_hours(timestamps):
+    """Calculate billable hours using old method (start to end elapsed time)."""
+    if not timestamps:
+        return None
+
+    start_time = timestamps[0]
+    now = datetime.now(timezone.utc)
+    duration_hours = (now - start_time).total_seconds() / 3600
+    billable_hours = math.ceil(duration_hours / 0.25) * 0.25
+
+    return {
+        'start': start_time,
+        'now': now,
+        'elapsed_hours': duration_hours,
+        'billable_hours': billable_hours,
+        'message_count': len(timestamps)
+    }
+
+def format_duration(hours):
+    """Format hours as 'Xh Ym' for readability."""
+    h = int(hours)
+    m = int((hours - h) * 60)
+    if h > 0:
+        return f"{h}h {m}m"
+    else:
+        return f"{m}m"
+
+def update_project_hours(project_name, hours):
+    """Update project tracker with billable hours."""
+    projects_dir = os.environ.get('PROJECTS_DIR')
+    if not projects_dir:
+        print("❌ $PROJECTS_DIR not set", file=sys.stderr)
+        sys.exit(1)
+
+    cmd = ['project-update', project_name, 'add-hours', str(hours)]
+    result = run(cmd, cwd=projects_dir, capture_output=True, text=True)
+
+    if result.returncode != 0:
+        print(f"❌ Failed to update project: {result.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+    return result.stdout
+
+def main():
+    # Parse arguments
+    project_name = None
+    should_update = False
+    use_elapsed = False
+    gap_threshold = 15
+
+    i = 1
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+
+        if arg == '--update':
+            should_update = True
+        elif arg == '--elapsed':
+            use_elapsed = True
+        elif arg == '--gap-threshold':
+            if i + 1 < len(sys.argv):
+                gap_threshold = int(sys.argv[i + 1])
+                i += 1
+            else:
+                print("❌ --gap-threshold requires a value", file=sys.stderr)
+                sys.exit(1)
+        elif not arg.startswith('--'):
+            project_name = arg
+
+        i += 1
+
+    # Find current session and extract timestamps
+    session_file = find_current_session()
+    timestamps = get_session_timestamps(session_file)
+
+    if not timestamps:
+        print("❌ No message timestamps found in session", file=sys.stderr)
+        sys.exit(1)
+
+    # Calculate hours using chosen method
+    if use_elapsed:
+        results = calculate_elapsed_hours(timestamps)
+
+        # Display results (old format)
+        print(f"Session started: {results['start'].astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+        print(f"Current time:    {results['now'].astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+        print(f"Duration:        {results['elapsed_hours']:.2f} hours ({int(results['elapsed_hours'] * 60)} minutes)")
+        print(f"Billable:        {results['billable_hours']:.2f} hours (rounded to 0.25h)")
+    else:
+        results = calculate_activity_based_hours(timestamps, gap_threshold)
+
+        # Display results (new format)
+        print(f"Session started: {results['start'].astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+        print(f"Last activity:   {results['end'].astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+        print(f"Messages:        {results['message_count']}")
+        print("━" * 60)
+        print(f"Elapsed time:    {format_duration(results['elapsed_hours'])} (wall clock)")
+        print(f"Active time:     {format_duration(results['active_hours'])} ({gap_threshold}min gap threshold)")
+        print(f"Work blocks:     {len(results['work_blocks'])} period{'s' if len(results['work_blocks']) != 1 else ''}")
+
+        if results['idle_hours'] > 0.1:
+            idle_pct = (results['idle_hours'] / results['elapsed_hours']) * 100
+            print(f"Idle time:       {format_duration(results['idle_hours'])} ({idle_pct:.0f}%)")
+
+        print("━" * 60)
+        print(f"Billable:        {results['billable_hours']:.2f} hours")
+
+        if results['billable_hours'] != results['elapsed_hours']:
+            saved = math.ceil(results['elapsed_hours'] / 0.25) * 0.25 - results['billable_hours']
+            if saved > 0:
+                print(f"                 ({saved:.2f}h saved vs elapsed-time method)")
+
+    # Update project if requested
+    if project_name and should_update:
+        print()
+        output = update_project_hours(project_name, results['billable_hours'])
+        print(output.strip())
+    elif project_name:
+        print()
+        print(f"💡 To bill {results['billable_hours']:.2f}h to '{project_name}', run:")
+        print(f"   session-hours {project_name} --update")
+
+    if not use_elapsed and not project_name:
+        print()
+        print("💡 Use --elapsed for old elapsed-time method")
+        print(f"💡 Use --gap-threshold N to adjust idle threshold (current: {gap_threshold}min)")
+
+    # Return billable hours for scripting
+    return results['billable_hours']
+
+if __name__ == '__main__':
+    billable = main()
+    sys.exit(0)

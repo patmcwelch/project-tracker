@@ -1,0 +1,20 @@
+# Project tracking data (personal)
+.project-tracker.tsv
+.sessions.tsv
+
+# macOS
+.DS_Store
+._*
+
+# Vim
+*.swp
+*.swo
+*~
+
+# Backup files
+*.bak
+*.backup
+
+# Local configuration
+*.local
+.env

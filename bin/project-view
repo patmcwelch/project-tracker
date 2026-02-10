@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# project-view - Display project tracker as a formatted table
+
+set -euo pipefail
+
+TRACKER_FILE="$HOME/Library/Mobile Documents/com~apple~CloudDocs/Documents/1-projects/.project-tracker.tsv"
+
+if [[ ! -f "$TRACKER_FILE" ]]; then
+  echo "Error: Tracker file not found at $TRACKER_FILE" >&2
+  exit 1
+fi
+
+# Check for filters
+FILTER=""
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    active|Active)
+      FILTER="Active"
+      ;;
+    paused|Paused)
+      FILTER="Paused"
+      ;;
+    deployed|Deployed)
+      FILTER="Deployed"
+      ;;
+    planned|Planned)
+      FILTER="Planned"
+      ;;
+    archived|Archived)
+      FILTER="Archived"
+      ;;
+    cancelled|Cancelled)
+      FILTER="Cancelled"
+      ;;
+    *)
+      echo "Usage: project-view [active|paused|deployed|planned|archived|cancelled]"
+      echo "       project-view (shows all)"
+      exit 1
+      ;;
+  esac
+fi
+
+# Display table
+if [[ -z "$FILTER" ]]; then
+  # Show all projects
+  column -t -s $'\t' "$TRACKER_FILE"
+else
+  # Filter by status
+  head -1 "$TRACKER_FILE" | column -t -s $'\t'
+  tail -n +2 "$TRACKER_FILE" | grep -i "$FILTER" | column -t -s $'\t'
+fi

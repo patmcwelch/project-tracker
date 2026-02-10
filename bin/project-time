@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# project-time - Estimate project time from git commit history
+
+import subprocess
+import sys
+from pathlib import Path
+from datetime import datetime
+from collections import defaultdict
+
+PROJECTS_DIR = Path.home() / 'Library' / 'Mobile Documents' / 'com~apple~CloudDocs' / 'Documents' / '1-projects'
+TRACKER_FILE = PROJECTS_DIR / '.project-tracker.tsv'
+
+# Time estimation heuristic:
+# Commits within 2 hours = one work session
+# Count 1 hour per session
+SESSION_GAP_HOURS = 2
+HOURS_PER_SESSION = 1.0
+
+def get_git_commits(project_path):
+    """Get commit timestamps from a git repository."""
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(project_path), 'log', '--format=%ct', '--all'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+
+        if result.returncode != 0:
+            return []
+
+        timestamps = [int(ts) for ts in result.stdout.strip().split('\n') if ts]
+        return sorted(timestamps, reverse=True)  # Most recent first
+
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError):
+        return []
+
+def estimate_hours(timestamps):
+    """Estimate hours from commit timestamps using session heuristic."""
+    if not timestamps:
+        return 0.0
+
+    sessions = 1
+    prev_ts = timestamps[0]
+
+    for ts in timestamps[1:]:
+        # If commits are more than SESSION_GAP_HOURS apart, new session
+        hours_diff = (prev_ts - ts) / 3600
+        if hours_diff > SESSION_GAP_HOURS:
+            sessions += 1
+        prev_ts = ts
+
+    return sessions * HOURS_PER_SESSION
+
+def get_first_commit_date(timestamps):
+    """Get the date of the first (oldest) commit."""
+    if not timestamps:
+        return None
+    return datetime.fromtimestamp(timestamps[-1]).strftime('%Y-%m-%d')
+
+def get_last_commit_date(timestamps):
+    """Get the date of the last (most recent) commit."""
+    if not timestamps:
+        return None
+    return datetime.fromtimestamp(timestamps[0]).strftime('%Y-%m-%d')
+
+def scan_projects():
+    """Scan all projects for git history."""
+    project_times = {}
+
+    if not PROJECTS_DIR.exists():
+        print(f"Error: Projects directory not found: {PROJECTS_DIR}", file=sys.stderr)
+        return {}
+
+    for project_dir in sorted(PROJECTS_DIR.iterdir()):
+        if not project_dir.is_dir() or project_dir.name.startswith('.'):
+            continue
+
+        git_dir = project_dir / '.git'
+        if not git_dir.exists():
+            continue
+
+        print(f"Scanning {project_dir.name}...", file=sys.stderr)
+
+        timestamps = get_git_commits(project_dir)
+
+        if timestamps:
+            project_times[project_dir.name] = {
+                'hours': estimate_hours(timestamps),
+                'commits': len(timestamps),
+                'first_commit': get_first_commit_date(timestamps),
+                'last_commit': get_last_commit_date(timestamps)
+            }
+
+    return project_times
+
+def display_times(project_times):
+    """Display time estimates in a formatted table."""
+    if not project_times:
+        print("\nNo git repositories found in projects directory")
+        return
+
+    print("\n" + "="*90)
+    print(f"{'Project':<35} {'Commits':>8} {'Est. Hours':>12} {'First Commit':>15} {'Last Commit':>15}")
+    print("="*90)
+
+    total_hours = 0
+    total_commits = 0
+
+    for project, data in sorted(project_times.items()):
+        commits = data['commits']
+        hours = data['hours']
+        first = data['first_commit']
+        last = data['last_commit']
+
+        total_commits += commits
+        total_hours += hours
+
+        print(f"{project:<35} {commits:>8} {hours:>12.1f} {first:>15} {last:>15}")
+
+    print("-"*90)
+    print(f"{'TOTAL':<35} {total_commits:>8} {total_hours:>12.1f}")
+    print("="*90)
+    print(f"\nNote: Estimates assume {HOURS_PER_SESSION}h per session, with {SESSION_GAP_HOURS}h gaps between sessions\n")
+
+def update_tracker(project_times):
+    """Update the tracker file with time estimates and dates."""
+    if not TRACKER_FILE.exists():
+        print(f"Error: Tracker file not found: {TRACKER_FILE}", file=sys.stderr)
+        return False
+
+    # Read current tracker
+    with open(TRACKER_FILE, 'r') as f:
+        lines = f.readlines()
+
+    # Update columns for each project
+    updated_count = 0
+    for i, line in enumerate(lines):
+        if i == 0:  # Skip header
+            continue
+
+        fields = line.strip().split('\t')
+        if len(fields) >= 11:
+            project_name = fields[0]
+
+            if project_name in project_times:
+                data = project_times[project_name]
+
+                # Only update if not already set
+                if fields[3] == '-':  # Started date
+                    fields[3] = data['first_commit']
+                if fields[9] == '-' or float(fields[9]) == 0.0:  # Hours
+                    fields[9] = f"{data['hours']:.1f}"
+                if fields[10] == '-':  # Last_Active
+                    fields[10] = data['last_commit']
+
+                lines[i] = '\t'.join(fields) + '\n'
+                updated_count += 1
+
+    # Write back
+    with open(TRACKER_FILE, 'w') as f:
+        f.writelines(lines)
+
+    print(f"\n✓ Updated {updated_count} projects in tracker file", file=sys.stderr)
+    return True
+
+def main():
+    """Main entry point."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description='Estimate project time from git commit history',
+        epilog='Uses a session-based heuristic: commits within 2 hours = one session of 1 hour'
+    )
+    parser.add_argument('--update', '-u', action='store_true',
+                        help='Update the tracker file with estimates (only fills empty fields)')
+    parser.add_argument('--quiet', '-q', action='store_true',
+                        help='Suppress display output')
+
+    args = parser.parse_args()
+
+    # Scan projects
+    project_times = scan_projects()
+
+    # Display results
+    if not args.quiet:
+        display_times(project_times)
+
+    # Update tracker if requested
+    if args.update:
+        update_tracker(project_times)
+        if not args.quiet:
+            print("\nRun 'project-view' to see updated tracker")
+    else:
+        print("\nTo update tracker file, run: project-time --update")
+
+if __name__ == '__main__':
+    main()

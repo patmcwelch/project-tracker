@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# project-tokens - Aggregate Claude Code token usage by project
+
+import json
+import sys
+import os
+from pathlib import Path
+from collections import defaultdict
+
+# Paths
+def find_session_dir():
+    """Find the Claude Code session directory dynamically."""
+    projects_root = Path.home() / '.claude' / 'projects'
+    if not projects_root.exists():
+        return None
+
+    # Find first subdirectory (session logs are stored in subdirs)
+    subdirs = [d for d in projects_root.iterdir() if d.is_dir()]
+    if subdirs:
+        return subdirs[0]  # Use first session directory found
+    return None
+
+SESSION_DIR = find_session_dir()
+PROJECTS_DIR = Path(os.environ.get('PROJECTS_DIR', Path.home() / 'Documents' / '1-projects'))
+TRACKER_FILE = PROJECTS_DIR / '.project-tracker.tsv'
+
+def parse_sessions():
+    """Parse all session .jsonl files and aggregate tokens by project."""
+    project_tokens = defaultdict(lambda: {'input': 0, 'output': 0, 'cache': 0})
+
+    if not SESSION_DIR.exists():
+        print(f"Error: Session directory not found: {SESSION_DIR}", file=sys.stderr)
+        return {}
+
+    jsonl_files = list(SESSION_DIR.glob('*.jsonl'))
+
+    if not jsonl_files:
+        print("Warning: No session files found", file=sys.stderr)
+        return {}
+
+    print(f"Parsing {len(jsonl_files)} session files...", file=sys.stderr)
+
+    for jsonl_file in jsonl_files:
+        try:
+            with open(jsonl_file, 'r') as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line.strip())
+
+                        # Look for assistant messages with token usage
+                        if entry.get('type') == 'assistant' and 'message' in entry:
+                            message = entry['message']
+
+                            if 'usage' in message:
+                                usage = message['usage']
+                                cwd = entry.get('cwd', '')
+
+                                # Extract project name from cwd
+                                if str(PROJECTS_DIR) in cwd:
+                                    # Get the project folder name
+                                    rel_path = Path(cwd).relative_to(PROJECTS_DIR)
+                                    project_name = str(rel_path).split('/')[0]
+
+                                    # Aggregate tokens
+                                    project_tokens[project_name]['input'] += usage.get('input_tokens', 0)
+                                    project_tokens[project_name]['output'] += usage.get('output_tokens', 0)
+
+                                    # Include cache tokens for cost awareness
+                                    project_tokens[project_name]['cache'] += (
+                                        usage.get('cache_read_input_tokens', 0) +
+                                        usage.get('cache_creation_input_tokens', 0)
+                                    )
+
+                    except json.JSONDecodeError:
+                        continue
+
+        except Exception as e:
+            print(f"Warning: Error reading {jsonl_file.name}: {e}", file=sys.stderr)
+            continue
+
+    return dict(project_tokens)
+
+def display_tokens(project_tokens):
+    """Display token usage in a formatted table."""
+    if not project_tokens:
+        print("\nNo token usage found for projects in $PROJECTS_DIR")
+        return
+
+    print("\n" + "="*80)
+    print(f"{'Project':<35} {'Input':>12} {'Output':>12} {'Cache':>12} {'Total':>12}")
+    print("="*80)
+
+    total_input = 0
+    total_output = 0
+    total_cache = 0
+
+    for project, tokens in sorted(project_tokens.items()):
+        input_tok = tokens['input']
+        output_tok = tokens['output']
+        cache_tok = tokens['cache']
+        total_tok = input_tok + output_tok
+
+        total_input += input_tok
+        total_output += output_tok
+        total_cache += cache_tok
+
+        print(f"{project:<35} {input_tok:>12,} {output_tok:>12,} {cache_tok:>12,} {total_tok:>12,}")
+
+    print("-"*80)
+    print(f"{'TOTAL':<35} {total_input:>12,} {total_output:>12,} {total_cache:>12,} {(total_input+total_output):>12,}")
+    print("="*80)
+
+    # Cost estimate (Sonnet 4.5 pricing)
+    input_cost = (total_input / 1_000_000) * 3.0  # $3 per 1M input tokens
+    output_cost = (total_output / 1_000_000) * 15.0  # $15 per 1M output tokens
+    cache_cost = (total_cache / 1_000_000) * 0.30  # $0.30 per 1M cache read tokens
+    total_cost = input_cost + output_cost + cache_cost
+
+    print(f"\nEstimated cost (Sonnet 4.5): ${total_cost:.2f}")
+    print(f"  Input:  ${input_cost:.2f} ({total_input:,} tokens)")
+    print(f"  Output: ${output_cost:.2f} ({total_output:,} tokens)")
+    print(f"  Cache:  ${cache_cost:.2f} ({total_cache:,} tokens)\n")
+
+def update_tracker(project_tokens):
+    """Update the tracker file with token counts."""
+    if not TRACKER_FILE.exists():
+        print(f"Error: Tracker file not found: {TRACKER_FILE}", file=sys.stderr)
+        return False
+
+    # Read current tracker
+    with open(TRACKER_FILE, 'r') as f:
+        lines = f.readlines()
+
+    # Update token columns for each project
+    updated_count = 0
+    for i, line in enumerate(lines):
+        if i == 0:  # Skip header
+            continue
+
+        fields = line.strip().split('\t')
+        if len(fields) >= 9:
+            project_name = fields[0]
+
+            if project_name in project_tokens:
+                tokens = project_tokens[project_name]
+                fields[7] = str(tokens['input'])   # Input_Tokens column
+                fields[8] = str(tokens['output'])  # Output_Tokens column
+                lines[i] = '\t'.join(fields) + '\n'
+                updated_count += 1
+
+    # Write back
+    with open(TRACKER_FILE, 'w') as f:
+        f.writelines(lines)
+
+    print(f"\n✓ Updated {updated_count} projects in tracker file", file=sys.stderr)
+    return True
+
+def main():
+    """Main entry point."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Track Claude Code token usage by project')
+    parser.add_argument('--update', '-u', action='store_true',
+                        help='Update the tracker file with token counts')
+    parser.add_argument('--quiet', '-q', action='store_true',
+                        help='Suppress display output')
+
+    args = parser.parse_args()
+
+    # Parse sessions
+    project_tokens = parse_sessions()
+
+    # Display results
+    if not args.quiet:
+        display_tokens(project_tokens)
+
+    # Update tracker if requested
+    if args.update:
+        update_tracker(project_tokens)
+        if not args.quiet:
+            print("\nRun 'project-view' to see updated tracker")
+    else:
+        print("\nTo update tracker file, run: project-tokens --update")
+
+if __name__ == '__main__':
+    main()
